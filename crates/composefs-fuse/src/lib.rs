@@ -695,7 +695,14 @@ impl Filesystem for ComposefsFuse {
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         let Some(nid) = Nid::from_fuse_ino(ino, self.root_nid()) else {
             return reply.error(fuser::Errno::EINVAL);
         };
