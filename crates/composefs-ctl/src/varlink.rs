@@ -903,24 +903,13 @@ async fn run_compute_id<ObjectID: FsVerityHashValue>(
     })
 }
 
-// The `zlink::service` macro emits several `pub` helper enums (method dispatch,
-// reply params, etc.) as siblings of the impl block. Those cannot be annotated
-// individually, so the macro invocation lives in a dedicated private submodule
-// where `missing_docs` is relaxed. The generated `Service` trait impl applies
-// to `CfsctlService` regardless of the module it is written in.
+// The `zlink::interface` macro emits several `pub` helper types (method
+// dispatch, reply params, etc.) as siblings of the impl block. Those cannot be
+// annotated individually, so the interfaces live in dedicated private
+// submodules where `missing_docs` is relaxed.
 //
-// There are two variants of this module selected at compile time. The macro
-// cannot cfg-gate individual methods (it doesn't propagate `#[cfg]`), and the
-// dispatch enum derives its variants from wire method names (so both
-// interfaces must live in ONE impl block). So when the `oci` feature is on we
-// emit a single impl that hosts BOTH `org.composefs.Repository` and
-// `org.composefs.Oci`; otherwise we emit a Repository-only impl.
-//
-// The interface attribute on each method is "sticky": once a method sets
-// `interface = "org.composefs.Oci"` the macro keeps using it for subsequent
-// methods until changed. The Repository methods come first and inherit the
-// seeded `org.composefs.Repository` interface.
-#[cfg(not(feature = "oci"))]
+// Each varlink interface is its own (stateless) type; the open repository
+// table they share is the `#[zlink(state)]` of [`CfsctlVarlinkService`].
 mod service_impl {
     #![allow(missing_docs)]
 
@@ -931,15 +920,65 @@ mod service_impl {
         run_gc, run_image_objects, run_init_repository, run_list_image_refs, run_mount,
     };
     use composefs::fsverity::{Sha256HashValue, Sha512HashValue};
+    #[cfg(feature = "oci")]
+    use {
+        super::layer_sync::{
+            FinalizeImageReply, GetInfoReply, GetLayerReply, HasLayerReply, LayerRef, PutLayerReply,
+        },
+        super::oci::{
+            ListImagesReply, OciComputeIdReply, OciError, OciFsckReply, OciInspectReply,
+            PullProgress, parse_local_fetch, pull_stream,
+        },
+        super::{
+            run_compute_id, run_inspect, run_list_images, run_oci_fsck, run_oci_mount, run_tag,
+            run_untag,
+        },
+        composefs::fsverity::FsVerityHashValue,
+        composefs_oci::layer_transport::{RepoLayerSource, serve_get_layer},
+        composefs_oci::varlink_types::GetLayerParams,
+        composefs_splitdirfdstream::seed_from_id,
+    };
 
-    #[zlink::service(
-        interface = "org.composefs.Repository",
+    /// The `org.composefs.Repository` varlink interface.
+    #[derive(Debug, Default)]
+    pub(crate) struct RepositoryInterface;
+
+    /// The `org.composefs.Oci` varlink interface.
+    #[cfg(feature = "oci")]
+    #[derive(Debug, Default)]
+    pub(crate) struct OciInterface;
+
+    /// The varlink service served by cfsctl, answering
+    /// `org.composefs.Repository` (and, with the `oci` feature,
+    /// `org.composefs.Oci`) on one socket.
+    #[derive(Debug, zlink::Service)]
+    #[zlink(
         vendor = "org.composefs",
         product = "cfsctl",
         version = env!("CARGO_PKG_VERSION"),
         url = "https://github.com/composefs/composefs-rs"
     )]
-    impl<Sock> CfsctlService {
+    pub(crate) struct CfsctlVarlinkService {
+        #[zlink(state)]
+        state: CfsctlService,
+        repository: RepositoryInterface,
+        #[cfg(feature = "oci")]
+        oci: OciInterface,
+    }
+
+    impl From<CfsctlService> for CfsctlVarlinkService {
+        fn from(state: CfsctlService) -> Self {
+            Self {
+                state,
+                repository: RepositoryInterface,
+                #[cfg(feature = "oci")]
+                oci: OciInterface,
+            }
+        }
+    }
+
+    #[zlink::interface("org.composefs.Repository")]
+    impl<Sock> RepositoryInterface {
         /// Initialize a new repository at the given path, or verify that an
         /// existing one matches the requested algorithm (idempotent).
         ///
@@ -950,13 +989,14 @@ mod service_impl {
         /// The `insecure` flag mirrors `cfsctl init --insecure`: when `true`,
         /// fs-verity is not required on `meta.json`.
         async fn init_repository(
-            &mut self,
+            &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             path: String,
             algorithm: Option<String>,
             insecure: Option<bool>,
         ) -> std::result::Result<InitRepositoryReply, RepositoryError> {
             let algorithm = parse_algorithm(algorithm.as_deref())?;
-            let insecure = insecure.unwrap_or(self.open_opts.insecure);
+            let insecure = insecure.unwrap_or(svc.open_opts.insecure);
             run_init_repository(std::path::Path::new(&path), algorithm, insecure)
         }
 
@@ -966,19 +1006,20 @@ mod service_impl {
         /// if none exists, or upgrade an old-format (pre-`meta.json`) repository
         /// in place.
         ///
-        /// Unlike [`init_repository`](Self::init_repository), this never fails
+        /// Unlike [`init_repository`](RepositoryInterface::init_repository), this never fails
         /// due to a configuration mismatch with an existing repository — it is
         /// the appropriate method for idempotent "make sure this repo exists"
         /// callers (e.g. a service ensuring its repository is available at
         /// startup).
         async fn ensure_repository(
-            &mut self,
+            &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             path: String,
             algorithm: Option<String>,
             insecure: Option<bool>,
         ) -> std::result::Result<EnsureRepositoryReply, RepositoryError> {
             let algorithm = parse_algorithm(algorithm.as_deref())?;
-            let insecure = insecure.unwrap_or(self.open_opts.insecure);
+            let insecure = insecure.unwrap_or(svc.open_opts.insecure);
             let status =
                 run_ensure_repository(std::path::Path::new(&path), algorithm, insecure, None)
                     .map_err(|e| RepositoryError::InternalError {
@@ -991,22 +1032,24 @@ mod service_impl {
         ///
         /// Exactly one of `path`, `user`, `system` must be set.
         async fn open_repository(
-            &mut self,
+            &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             path: Option<String>,
             user: Option<bool>,
             system: Option<bool>,
             #[zlink(connection)] conn: &mut zlink::Connection<Sock>,
         ) -> std::result::Result<OpenRepositoryReply, RepositoryError> {
-            let selected = Self::resolve_selector(path, user, system)?;
-            self.do_open(&selected, Some(conn.id()))
+            let selected = CfsctlService::resolve_selector(path, user, system)?;
+            svc.do_open(&selected, Some(conn.id()))
         }
 
         /// Close a previously opened repository handle.
         async fn close_repository(
-            &mut self,
+            &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
         ) -> std::result::Result<(), RepositoryError> {
-            self.repos
+            svc.repos
                 .remove(&handle)
                 .map(|_| ())
                 .ok_or(RepositoryError::InvalidHandle { handle })
@@ -1019,11 +1062,12 @@ mod service_impl {
         /// checked.
         async fn fsck(
             &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             metadata_only: Option<bool>,
         ) -> std::result::Result<FsckReply, RepositoryError> {
             let metadata_only = metadata_only.unwrap_or(false);
-            let result = match self.lookup_repo(handle)? {
+            let result = match svc.lookup_repo(handle)? {
                 OpenRepo::Sha256(ref r) => run_fsck::<Sha256HashValue>(r, metadata_only).await,
                 OpenRepo::Sha512(ref r) => run_fsck::<Sha512HashValue>(r, metadata_only).await,
             }?;
@@ -1033,11 +1077,12 @@ mod service_impl {
         /// Run garbage collection (or a dry run) and return what was removed.
         async fn gc(
             &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             dry_run: bool,
             roots: Vec<String>,
         ) -> std::result::Result<GcReply, RepositoryError> {
-            match self.lookup_repo(handle)? {
+            match svc.lookup_repo(handle)? {
                 OpenRepo::Sha256(ref r) => run_gc::<Sha256HashValue>(r, dry_run, roots).await,
                 OpenRepo::Sha512(ref r) => run_gc::<Sha512HashValue>(r, dry_run, roots).await,
             }
@@ -1046,10 +1091,11 @@ mod service_impl {
         /// List the objects referenced by a single image.
         async fn image_objects(
             &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             name: String,
         ) -> std::result::Result<ImageObjectsReply, RepositoryError> {
-            match self.lookup_repo(handle)? {
+            match svc.lookup_repo(handle)? {
                 OpenRepo::Sha256(ref r) => run_image_objects::<Sha256HashValue>(r, name).await,
                 OpenRepo::Sha512(ref r) => run_image_objects::<Sha512HashValue>(r, name).await,
             }
@@ -1058,9 +1104,10 @@ mod service_impl {
         /// List all named image references in the repository.
         async fn list_image_refs(
             &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
         ) -> std::result::Result<ListImageRefsReply, RepositoryError> {
-            match self.lookup_repo(handle)? {
+            match svc.lookup_repo(handle)? {
                 OpenRepo::Sha256(ref r) => run_list_image_refs::<Sha256HashValue>(r),
                 OpenRepo::Sha512(ref r) => run_list_image_refs::<Sha512HashValue>(r),
             }
@@ -1074,6 +1121,7 @@ mod service_impl {
         #[zlink(return_fds)]
         async fn mount(
             &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             name: String,
             options: MountParams,
@@ -1082,7 +1130,7 @@ mod service_impl {
             std::result::Result<MountReply, RepositoryError>,
             Vec<std::os::fd::OwnedFd>,
         ) {
-            let result = match self.lookup_repo(handle) {
+            let result = match svc.lookup_repo(handle) {
                 Ok(OpenRepo::Sha256(ref r)) => {
                     run_mount::<Sha256HashValue>(r, &name, &options, fds)
                 }
@@ -1097,220 +1145,21 @@ mod service_impl {
             }
         }
     }
-}
 
-// Combined variant: hosts BOTH the `org.composefs.Repository` and
-// `org.composefs.Oci` interfaces from a single impl block on `CfsctlService`,
-// so one service answers both interfaces on one socket. See the comment above
-// for why this can't be cfg-gated method-by-method.
-#[cfg(feature = "oci")]
-mod service_impl {
-    #![allow(missing_docs)]
-
-    use super::layer_sync::{
-        FinalizeImageReply, GetInfoReply, GetLayerReply, HasLayerReply, LayerRef, PutLayerReply,
-    };
-    use super::oci::{
-        ListImagesReply, OciComputeIdReply, OciError, OciFsckReply, OciInspectReply, PullProgress,
-        parse_local_fetch, pull_stream,
-    };
-    use super::{
-        CfsctlService, EnsureRepositoryReply, FsckReply, GcReply, ImageObjectsReply,
-        InitRepositoryReply, ListImageRefsReply, MountParams, MountReply, OpenRepo,
-        OpenRepositoryReply, RepositoryError, parse_algorithm, run_compute_id,
-        run_ensure_repository, run_fsck, run_gc, run_image_objects, run_init_repository,
-        run_inspect, run_list_image_refs, run_list_images, run_mount, run_oci_fsck, run_oci_mount,
-        run_tag, run_untag,
-    };
-    use composefs::fsverity::{FsVerityHashValue, Sha256HashValue, Sha512HashValue};
-    use composefs_oci::layer_transport::{RepoLayerSource, serve_get_layer};
-    use composefs_oci::varlink_types::GetLayerParams;
-    use composefs_splitdirfdstream::seed_from_id;
-
-    #[zlink::service(
-        interface = "org.composefs.Repository",
-        vendor = "org.composefs",
-        product = "cfsctl",
-        version = env!("CARGO_PKG_VERSION"),
-        url = "https://github.com/composefs/composefs-rs"
-    )]
-    impl<Sock> CfsctlService {
-        // --- org.composefs.Repository (inherits the seeded interface) ---
-
-        /// Initialize a new repository at the given path, or verify that an
-        /// existing one matches the requested algorithm (idempotent).
-        ///
-        /// Creates the directory (and any parents) if they do not exist.
-        /// `algorithm` must be a valid fs-verity algorithm string such as
-        /// `"fsverity-sha512-12"` (the default) or `"fsverity-sha256-12"`.
-        /// When omitted the service default (`fsverity-sha512-12`) is used.
-        /// The `insecure` flag mirrors `cfsctl init --insecure`: when `true`,
-        /// fs-verity is not required on `meta.json`.
-        async fn init_repository(
-            &mut self,
-            path: String,
-            algorithm: Option<String>,
-            insecure: Option<bool>,
-        ) -> std::result::Result<InitRepositoryReply, RepositoryError> {
-            let algorithm = parse_algorithm(algorithm.as_deref())?;
-            let insecure = insecure.unwrap_or(self.open_opts.insecure);
-            run_init_repository(std::path::Path::new(&path), algorithm, insecure)
-        }
-
-        /// Ensure a repository exists at the given path: open it as-is if it
-        /// already exists (preserving its on-disk configuration even if it
-        /// differs from the crate's current defaults), initialize a fresh one
-        /// if none exists, or upgrade an old-format (pre-`meta.json`) repository
-        /// in place.
-        ///
-        /// Unlike [`init_repository`](Self::init_repository), this never fails
-        /// due to a configuration mismatch with an existing repository — it is
-        /// the appropriate method for idempotent "make sure this repo exists"
-        /// callers (e.g. a service ensuring its repository is available at
-        /// startup).
-        async fn ensure_repository(
-            &mut self,
-            path: String,
-            algorithm: Option<String>,
-            insecure: Option<bool>,
-        ) -> std::result::Result<EnsureRepositoryReply, RepositoryError> {
-            let algorithm = parse_algorithm(algorithm.as_deref())?;
-            let insecure = insecure.unwrap_or(self.open_opts.insecure);
-            let status =
-                run_ensure_repository(std::path::Path::new(&path), algorithm, insecure, None)
-                    .map_err(|e| RepositoryError::InternalError {
-                        message: format!("{e:#}"),
-                    })?;
-            Ok(EnsureRepositoryReply { status })
-        }
-
-        /// Open and validate a repository, returning an opaque handle.
-        ///
-        /// Exactly one of `path`, `user`, `system` must be set.
-        async fn open_repository(
-            &mut self,
-            path: Option<String>,
-            user: Option<bool>,
-            system: Option<bool>,
-            #[zlink(connection)] conn: &mut zlink::Connection<Sock>,
-        ) -> std::result::Result<OpenRepositoryReply, RepositoryError> {
-            let selected = Self::resolve_selector(path, user, system)?;
-            self.do_open(&selected, Some(conn.id()))
-        }
-
-        /// Close a previously opened repository handle.
-        async fn close_repository(
-            &mut self,
-            handle: u64,
-        ) -> std::result::Result<(), RepositoryError> {
-            self.repos
-                .remove(&handle)
-                .map(|_| ())
-                .ok_or(RepositoryError::InvalidHandle { handle })
-        }
-
-        /// Check repository integrity and return the structured result.
-        ///
-        /// When `metadata_only` is true, the expensive per-object fs-verity
-        /// verification is skipped; only metadata and symlink structure are
-        /// checked.
-        async fn fsck(
-            &self,
-            handle: u64,
-            metadata_only: Option<bool>,
-        ) -> std::result::Result<FsckReply, RepositoryError> {
-            let metadata_only = metadata_only.unwrap_or(false);
-            let result = match self.lookup_repo(handle)? {
-                OpenRepo::Sha256(ref r) => run_fsck::<Sha256HashValue>(r, metadata_only).await,
-                OpenRepo::Sha512(ref r) => run_fsck::<Sha512HashValue>(r, metadata_only).await,
-            }?;
-            Ok(FsckReply::from(&result))
-        }
-
-        /// Run garbage collection (or a dry run) and return what was removed.
-        async fn gc(
-            &self,
-            handle: u64,
-            dry_run: bool,
-            roots: Vec<String>,
-        ) -> std::result::Result<GcReply, RepositoryError> {
-            match self.lookup_repo(handle)? {
-                OpenRepo::Sha256(ref r) => run_gc::<Sha256HashValue>(r, dry_run, roots).await,
-                OpenRepo::Sha512(ref r) => run_gc::<Sha512HashValue>(r, dry_run, roots).await,
-            }
-        }
-
-        /// List the objects referenced by a single image.
-        async fn image_objects(
-            &self,
-            handle: u64,
-            name: String,
-        ) -> std::result::Result<ImageObjectsReply, RepositoryError> {
-            match self.lookup_repo(handle)? {
-                OpenRepo::Sha256(ref r) => run_image_objects::<Sha256HashValue>(r, name).await,
-                OpenRepo::Sha512(ref r) => run_image_objects::<Sha512HashValue>(r, name).await,
-            }
-        }
-
-        /// List all named image references in the repository.
-        async fn list_image_refs(
-            &self,
-            handle: u64,
-        ) -> std::result::Result<ListImageRefsReply, RepositoryError> {
-            match self.lookup_repo(handle)? {
-                OpenRepo::Sha256(ref r) => run_list_image_refs::<Sha256HashValue>(r),
-                OpenRepo::Sha512(ref r) => run_list_image_refs::<Sha512HashValue>(r),
-            }
-        }
-
-        /// Create a detached mount of an image and return the mount fd.
-        ///
-        /// If overlay upper/work directories are needed, pass them as two fds
-        /// (upperdir, workdir) via SCM_RIGHTS. The returned fd is a detached
-        /// mount that the caller can attach with `move_mount()`.
-        #[zlink(return_fds)]
-        async fn mount(
-            &self,
-            handle: u64,
-            name: String,
-            options: MountParams,
-            #[zlink(fds)] fds: Vec<std::os::fd::OwnedFd>,
-        ) -> (
-            std::result::Result<MountReply, RepositoryError>,
-            Vec<std::os::fd::OwnedFd>,
-        ) {
-            let result = match self.lookup_repo(handle) {
-                Ok(OpenRepo::Sha256(ref r)) => {
-                    run_mount::<Sha256HashValue>(r, &name, &options, fds)
-                }
-                Ok(OpenRepo::Sha512(ref r)) => {
-                    run_mount::<Sha512HashValue>(r, &name, &options, fds)
-                }
-                Err(e) => Err(e),
-            };
-            match result {
-                Ok((reply, fds)) => (Ok(reply), fds),
-                Err(e) => (Err(e), vec![]),
-            }
-        }
-
-        // --- org.composefs.Oci ---
-        //
-        // The first OCI method sets `interface = "org.composefs.Oci"`; the
-        // macro then keeps that interface sticky for subsequent methods. Each
-        // OCI method is still annotated explicitly for clarity.
-
+    #[cfg(feature = "oci")]
+    #[zlink::interface("org.composefs.Oci")]
+    impl<Sock> OciInterface {
         /// List tagged OCI images in the repository.
         ///
         /// When `filter` is given, only images whose name contains that
         /// substring are returned.
-        #[zlink(interface = "org.composefs.Oci")]
         async fn list_images(
             &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             filter: Option<String>,
         ) -> std::result::Result<ListImagesReply, OciError> {
-            let images = match self.lookup_oci(handle)? {
+            let images = match svc.lookup_oci(handle)? {
                 OpenRepo::Sha256(ref r) => run_list_images::<Sha256HashValue>(r, filter).await,
                 OpenRepo::Sha512(ref r) => run_list_images::<Sha512HashValue>(r, filter).await,
             }?;
@@ -1319,43 +1168,43 @@ mod service_impl {
 
         /// Run an OCI-aware consistency check on the repository.
         ///
-        /// Renamed on the wire to `Check` so it does not collide with the
-        /// repository-level `Fsck` method (the dispatch enum keys on the wire
-        /// method name, which must be globally unique across both interfaces).
-        #[zlink(interface = "org.composefs.Oci", rename = "Check")]
+        /// Exposed on the wire as `Check`, which keeps it distinct from the
+        /// repository-level `Fsck` method.
+        #[zlink(rename = "Check")]
         async fn oci_fsck(
             &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             image: Option<String>,
         ) -> std::result::Result<OciFsckReply, OciError> {
-            match self.lookup_oci(handle)? {
+            match svc.lookup_oci(handle)? {
                 OpenRepo::Sha256(ref r) => run_oci_fsck::<Sha256HashValue>(r, image).await,
                 OpenRepo::Sha512(ref r) => run_oci_fsck::<Sha512HashValue>(r, image).await,
             }
         }
 
         /// Inspect a single OCI image.
-        #[zlink(interface = "org.composefs.Oci")]
         async fn inspect(
             &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             image: String,
         ) -> std::result::Result<OciInspectReply, OciError> {
-            match self.lookup_oci(handle)? {
+            match svc.lookup_oci(handle)? {
                 OpenRepo::Sha256(ref r) => run_inspect::<Sha256HashValue>(r, image).await,
                 OpenRepo::Sha512(ref r) => run_inspect::<Sha512HashValue>(r, image).await,
             }
         }
 
         /// Tag a manifest digest with a name.
-        #[zlink(interface = "org.composefs.Oci")]
         async fn tag(
             &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             manifest_digest: String,
             name: String,
         ) -> std::result::Result<(), OciError> {
-            match self.lookup_oci(handle)? {
+            match svc.lookup_oci(handle)? {
                 OpenRepo::Sha256(ref r) => {
                     run_tag::<Sha256HashValue>(r, manifest_digest, name).await
                 }
@@ -1366,25 +1215,29 @@ mod service_impl {
         }
 
         /// Remove a tag.
-        #[zlink(interface = "org.composefs.Oci")]
-        async fn untag(&self, handle: u64, name: String) -> std::result::Result<(), OciError> {
-            match self.lookup_oci(handle)? {
+        async fn untag(
+            &self,
+            #[zlink(state)] svc: &mut CfsctlService,
+            handle: u64,
+            name: String,
+        ) -> std::result::Result<(), OciError> {
+            match svc.lookup_oci(handle)? {
                 OpenRepo::Sha256(ref r) => run_untag::<Sha256HashValue>(r, name).await,
                 OpenRepo::Sha512(ref r) => run_untag::<Sha512HashValue>(r, name).await,
             }
         }
 
         /// Compute the composefs image ID for an OCI image.
-        #[zlink(interface = "org.composefs.Oci")]
         async fn compute_id(
             &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             image: String,
             verity: Option<String>,
             bootable: bool,
             xattrs: Option<composefs_oci::XattrFiltering>,
         ) -> std::result::Result<OciComputeIdReply, OciError> {
-            match self.lookup_oci(handle)? {
+            match svc.lookup_oci(handle)? {
                 OpenRepo::Sha256(ref r) => {
                     run_compute_id::<Sha256HashValue>(r, image, verity, bootable, xattrs).await
                 }
@@ -1408,11 +1261,12 @@ mod service_impl {
         /// needed (e.g. a UKI embedding a digest produced by an older
         /// composefs-rs release with different defaults, against a
         /// repository whose format version is now fixed).
-        #[zlink(interface = "org.composefs.Oci", more)]
+        #[zlink(more)]
         #[allow(clippy::too_many_arguments)]
         async fn pull(
             &self,
             more: bool,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             image: String,
             name: Option<String>,
@@ -1430,7 +1284,7 @@ mod service_impl {
             // returned stream owns everything it needs ('static). On a missing
             // handle, yield a one-shot error stream (`pull_stream` and the
             // error path share the same boxed-trait-object return type).
-            match self.repos.get(&handle).map(|entry| &entry.repo) {
+            match svc.repos.get(&handle).map(|entry| &entry.repo) {
                 Some(OpenRepo::Sha256(r)) => pull_stream::<Sha256HashValue>(
                     r.clone(),
                     image,
@@ -1468,9 +1322,10 @@ mod service_impl {
         /// EROFS image (or boot variant if `bootable` is true), and creates
         /// a composefs mount. If `options.overlay` is true, the fd array
         /// must contain upperdir and workdir fds.
-        #[zlink(interface = "org.composefs.Oci", return_fds)]
+        #[zlink(return_fds)]
         async fn oci_mount(
             &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             image: String,
             bootable: bool,
@@ -1480,7 +1335,7 @@ mod service_impl {
             std::result::Result<MountReply, OciError>,
             Vec<std::os::fd::OwnedFd>,
         ) {
-            let result = match self.lookup_oci(handle) {
+            let result = match svc.lookup_oci(handle) {
                 Ok(OpenRepo::Sha256(ref r)) => {
                     run_oci_mount::<Sha256HashValue>(r, &image, bootable, &options, fds)
                 }
@@ -1504,7 +1359,6 @@ mod service_impl {
         /// Return the capability tokens supported by this service.
         ///
         /// Currently advertises `"splitdirfdstream-v0"`.
-        #[zlink(interface = "org.composefs.Oci")]
         async fn get_info(&self) -> std::result::Result<GetInfoReply, OciError> {
             Ok(GetInfoReply {
                 features: vec!["splitdirfdstream-v0".into()],
@@ -1515,9 +1369,9 @@ mod service_impl {
         ///
         /// Returns `present = true` and the hex verity if found; `present =
         /// false` and `layer_verity = None` if not.
-        #[zlink(interface = "org.composefs.Oci")]
         async fn has_layer(
             &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             diff_id: String,
         ) -> std::result::Result<HasLayerReply, OciError> {
@@ -1547,7 +1401,7 @@ mod service_impl {
                 }
             }
 
-            match self.lookup_oci(handle)? {
+            match svc.lookup_oci(handle)? {
                 OpenRepo::Sha256(ref r) => check::<Sha256HashValue>(r, &content_id),
                 OpenRepo::Sha512(ref r) => check::<Sha512HashValue>(r, &content_id),
             }
@@ -1574,10 +1428,11 @@ mod service_impl {
         /// The producer runs on `spawn_blocking` so the async task is never blocked.
         /// For the repo case there is no external lock to release, so `keepalive_read`
         /// is moved into the producer closure and dropped when the producer finishes.
-        #[zlink(interface = "org.composefs.Oci", more, return_fds)]
+        #[zlink(more, return_fds)]
         async fn get_layer(
             &self,
             more: bool,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             params: GetLayerParams,
             #[zlink(fds)] _fds: Vec<std::os::fd::OwnedFd>,
@@ -1656,7 +1511,7 @@ mod service_impl {
                 })
             }
 
-            let frames = match self.lookup_oci(handle) {
+            let frames = match svc.lookup_oci(handle) {
                 Ok(OpenRepo::Sha256(ref r)) => {
                     do_serve_get_layer::<Sha256HashValue>(r, &content_id, &diff_id, more)
                 }
@@ -1702,9 +1557,9 @@ mod service_impl {
         ///
         /// The server always drains the pipe to avoid wedging the client's writer
         /// even if the layer is already present — the import is idempotent.
-        #[zlink(interface = "org.composefs.Oci")]
         async fn put_layer(
             &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             diff_id: String,
             zerocopy: bool,
@@ -1730,7 +1585,7 @@ mod service_impl {
             // Check whether the layer is already present (for the reply flag).
             // We still proceed with the drain regardless to avoid wedging the
             // client's writer if it is already producing.
-            let already_present = match self.lookup_oci(handle)? {
+            let already_present = match svc.lookup_oci(handle)? {
                 OpenRepo::Sha256(ref r) => r
                     .has_stream(&content_id)
                     .map_err(|e| OciError::InternalError {
@@ -1793,7 +1648,7 @@ mod service_impl {
                 })
             }
 
-            match self.lookup_oci(handle)? {
+            match svc.lookup_oci(handle)? {
                 OpenRepo::Sha256(ref r) => {
                     run_put_layer::<Sha256HashValue>(
                         r.clone(),
@@ -1828,9 +1683,9 @@ mod service_impl {
         ///
         /// Returns the digest and verity strings for both the manifest and config
         /// splitstreams.
-        #[zlink(interface = "org.composefs.Oci")]
         async fn finalize_image(
             &self,
+            #[zlink(state)] svc: &mut CfsctlService,
             handle: u64,
             manifest_json: String,
             config_json: String,
@@ -1892,7 +1747,7 @@ mod service_impl {
                 })
             }
 
-            match self.lookup_oci(handle)? {
+            match svc.lookup_oci(handle)? {
                 OpenRepo::Sha256(ref r) => {
                     run_finalize::<Sha256HashValue>(
                         r.clone(),
@@ -1917,6 +1772,8 @@ mod service_impl {
         }
     }
 }
+
+use service_impl::CfsctlVarlinkService;
 
 /// A `Listener` that yields a single pre-connected socket, then blocks forever.
 ///
@@ -2018,12 +1875,12 @@ pub(crate) fn try_activated_listener() -> Result<Option<ActivatedSocket>> {
 /// The server loop runs inside a [`tokio::task::LocalSet`] so request handlers
 /// can `spawn_local` `!Send` work (see [`pull_stream`]).  Both serve paths
 /// wrap exactly one `LocalSet`.
-pub(crate) async fn serve_activated<S>(service: S, listener: ActivatedListener) -> Result<()>
-where
-    S: zlink::Service<zlink::tokio::unix::Stream>,
-{
+pub(crate) async fn serve_activated(
+    service: CfsctlService,
+    listener: ActivatedListener,
+) -> Result<()> {
     log::info!("Listening on systemd-activated socket");
-    let server = zlink::Server::new(listener, service);
+    let server = zlink::Server::new(listener, CfsctlVarlinkService::from(service));
     tokio::task::LocalSet::new()
         .run_until(server.run())
         .await
@@ -2035,14 +1892,11 @@ where
 ///
 /// Used for both the socket-activated listening fd path and the normal
 /// `bind`-a-fresh-socket path (see [`serve`]).
-pub(crate) async fn serve_on_listener<S>(
-    service: S,
+pub(crate) async fn serve_on_listener(
+    service: CfsctlService,
     listener: zlink::tokio::unix::Listener,
-) -> Result<()>
-where
-    S: zlink::Service<zlink::tokio::unix::Stream>,
-{
-    let server = zlink::Server::new(listener, service);
+) -> Result<()> {
+    let server = zlink::Server::new(listener, CfsctlVarlinkService::from(service));
     tokio::task::LocalSet::new()
         .run_until(server.run())
         .await
@@ -2056,10 +1910,7 @@ where
 ///    - If listening (`SO_ACCEPTCONN`): serve with a normal accept loop.
 ///    - If connected (`varlinkctl exec:`): serve single-shot.
 /// 2. A freshly bound socket at `address` (which must be `Some`).
-pub(crate) async fn serve<S>(service: S, address: Option<&Path>) -> Result<()>
-where
-    S: zlink::Service<zlink::tokio::unix::Stream>,
-{
+pub(crate) async fn serve(service: CfsctlService, address: Option<&Path>) -> Result<()> {
     match try_activated_listener()? {
         Some(ActivatedSocket::Connected(l)) => return serve_activated(service, l).await,
         Some(ActivatedSocket::Listening(listener)) => {
@@ -3189,7 +3040,7 @@ pub(crate) fn spawn_in_process(
                     }
                 };
                 let listener = zlink::ReadyListener::new(server_zlink);
-                let server = zlink::Server::new(listener, service);
+                let server = zlink::Server::new(listener, CfsctlVarlinkService::from(service));
                 if let Err(e) = server.run().await {
                     log::warn!("CfsctlService in-process server error: {e:#?}");
                 }

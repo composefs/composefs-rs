@@ -294,13 +294,17 @@ mod service_impl {
         produce_splitdirfdstream, seed_from_id, spawn_self_reaping_producer, split_fds_into_frames,
     };
 
-    #[zlink::service(
-        interface = "org.composefs.Oci",
+    /// The varlink service, whose one interface is [`CstorLayerService`].
+    #[derive(Debug, zlink::Service)]
+    #[zlink(
         vendor = "org.composefs",
         product = "composefs-storage",
         version = env!("CARGO_PKG_VERSION"),
         url = "https://github.com/composefs/composefs-rs"
     )]
+    pub(super) struct CstorService(pub(super) CstorLayerService);
+
+    #[zlink::interface("org.composefs.Oci")]
     impl<Sock> CstorLayerService {
         /// Advertise the capabilities of this service.
         async fn get_info(&self) -> std::result::Result<GetInfoReply, CstorOciError> {
@@ -554,7 +558,7 @@ pub fn spawn_in_process(
                     }
                 };
                 let listener = zlink::ReadyListener::new(server_zlink);
-                let server = zlink::Server::new(listener, service);
+                let server = zlink::Server::new(listener, service_impl::CstorService(service));
 
                 tokio::select! {
                     res = server.run() => {
@@ -598,7 +602,7 @@ pub fn serve_on_socket_blocking(socket: std::os::unix::net::UnixStream) -> std::
         let stream = tokio::net::UnixStream::from_std(socket)?;
         let zs = zlink::tokio::unix::Stream::try_from(stream).map_err(std::io::Error::other)?;
         let listener = zlink::ReadyListener::new(zs);
-        let server = zlink::Server::new(listener, CstorLayerService);
+        let server = zlink::Server::new(listener, service_impl::CstorService(CstorLayerService));
         server
             .run()
             .await
