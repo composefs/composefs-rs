@@ -7,7 +7,6 @@ use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fmt::Display;
-use std::fmt::Write as WriteFmt;
 use std::fs::File;
 use std::io::BufRead;
 use std::io::Write;
@@ -173,6 +172,12 @@ fn unescape_limited(s: &str, max: usize) -> Result<Cow<'_, [u8]>> {
             anyhow::bail!("Input exceeded maximum length {max}");
         }
         if c != '\\' {
+            if max
+                .checked_sub(r.len())
+                .is_none_or(|left| c.len_utf8() > left)
+            {
+                anyhow::bail!("Input exceeded maximum length {max}");
+            }
             write!(r, "{c}").unwrap();
             continue;
         }
@@ -308,6 +313,12 @@ fn escape<W: std::fmt::Write>(out: &mut W, s: &[u8], mode: EscapeMode) -> std::f
     if s == b"-" {
         return out.write_str(r"\x2d");
     }
+    escape_raw(out, s, mode)
+}
+
+/// Escape a byte array without the special cases for empty and `-`, as C
+/// does for xattr keys and values.
+fn escape_raw<W: std::fmt::Write>(out: &mut W, s: &[u8], mode: EscapeMode) -> std::fmt::Result {
     for c in s.iter().copied() {
         // Escape `=` as hex in xattr keys.
         let is_special = c == b'\\' || (matches!((mode, c), (EscapeMode::XattrKey, b'=')));
@@ -594,6 +605,24 @@ impl Display for Mtime {
 
 impl Display for Entry<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.write(f, false)
+    }
+}
+
+impl Entry<'_> {
+    /// Serialize this entry in canonical form: like [`Display`], but with the
+    /// xattrs sorted, and with xattr keys and values escaped as C does, so
+    /// that an empty key or value and a value of `-` are kept exactly.
+    ///
+    /// Parsing the result, which sorts xattrs too, gives back an equal entry.
+    pub fn to_string_canonical(&self) -> String {
+        let mut s = String::new();
+        // Writing to a String cannot fail.
+        self.write(&mut s, true).unwrap();
+        s
+    }
+
+    fn write<W: std::fmt::Write>(&self, f: &mut W, canonical: bool) -> std::fmt::Result {
         escape(f, self.path.as_os_str().as_bytes(), EscapeMode::Standard)?;
         let hardlink_prefix = if matches!(self.item, Item::Hardlink { .. }) {
             "@"
@@ -632,6 +661,17 @@ impl Display for Entry<'_> {
             _ => {
                 write!(f, "- -")?;
             }
+        }
+        if canonical {
+            let mut xattrs: Vec<_> = self.xattrs.iter().collect();
+            xattrs.sort();
+            for xattr in xattrs {
+                f.write_char(' ')?;
+                escape_raw(f, xattr.key.as_bytes(), EscapeMode::XattrKey)?;
+                f.write_char('=')?;
+                escape_raw(f, &xattr.value, EscapeMode::Standard)?;
+            }
+            return Ok(());
         }
         for xattr in self.xattrs.iter() {
             f.write_char(' ')?;
@@ -706,6 +746,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
+        fmt::Write as _,
         fs::File,
         io::{BufWriter, Seek},
         process::Stdio,
@@ -798,6 +839,12 @@ mod tests {
         // But non-ASCII is currently owned out of conservatism
         assert!(matches!(unescape_limited("→", 6).unwrap(), Cow::Owned(_)));
         assert!(unescape_limited("foo→bar", 3).is_err());
+        // A final multibyte character must not exceed the byte limit.
+        assert!(unescape_limited("→", 2).is_err());
+        assert_eq!(unescape_limited("→", 3).unwrap().as_ref(), "→".as_bytes());
+        let content = format!("{}→", "a".repeat(MAX_INLINE_CONTENT - 1));
+        let line = format!("/file 0 100644 1 0 0 0 0.0 - {content} -");
+        assert!(Entry::parse(&line).is_err());
     }
 
     #[test]
@@ -1022,6 +1069,16 @@ mod tests {
         .unwrap();
         similar_asserts::assert_eq!(SPECIAL_DUMP, &entries);
         Ok(())
+    }
+
+    #[test]
+    fn test_canonical_roundtrip() {
+        // Empty keys and values, a lone `-`, `=` in keys and values, and
+        // duplicate keys, which Display does not keep exactly.
+        let line = r"/f 0 100644 1 0 0 0 0.0 - - - user.b=- user.a= =x user.a=1 a\x3db=c=d";
+        let entry = Entry::parse(line).unwrap();
+        let written = entry.to_string_canonical();
+        assert_eq!(Entry::parse(&written).unwrap(), entry);
     }
 
     #[test_with::executable(mkcomposefs)]
