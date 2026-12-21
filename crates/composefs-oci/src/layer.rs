@@ -18,17 +18,52 @@ use composefs::shared_internals::IO_BUF_CAPACITY;
 use crate::skopeo::TAR_LAYER_CONTENT_TYPE;
 use crate::tar::split_async;
 
+/// Docker image manifest v2 schema 2 layer media types.
+///
+/// Images in containers-storage that were loaded from a `docker-archive`
+/// (the default for `podman save` and `podman image scp`) keep a schema 2
+/// manifest, and containers/image then reports their uncompressed layers as
+/// `application/vnd.docker.image.rootfs.diff.tar` rather than the OCI type.
+const DOCKER_LAYER_TAR: &str = "application/vnd.docker.image.rootfs.diff.tar";
+const DOCKER_LAYER_TAR_GZIP: &str = "application/vnd.docker.image.rootfs.diff.tar.gzip";
+const DOCKER_FOREIGN_LAYER_TAR_GZIP: &str =
+    "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip";
+
+/// Compression used by a tar layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerCompression {
+    None,
+    Gzip,
+    Zstd,
+}
+
+/// Returns the compression of a tar layer, or `None` if the media type is
+/// not a tar layer.
+fn tar_layer_compression(media_type: &MediaType) -> Option<LayerCompression> {
+    match media_type {
+        MediaType::ImageLayer | MediaType::ImageLayerNonDistributable => {
+            Some(LayerCompression::None)
+        }
+        MediaType::ImageLayerGzip | MediaType::ImageLayerNonDistributableGzip => {
+            Some(LayerCompression::Gzip)
+        }
+        MediaType::ImageLayerZstd | MediaType::ImageLayerNonDistributableZstd => {
+            Some(LayerCompression::Zstd)
+        }
+        MediaType::Other(other) => match other.as_str() {
+            DOCKER_LAYER_TAR => Some(LayerCompression::None),
+            DOCKER_LAYER_TAR_GZIP | DOCKER_FOREIGN_LAYER_TAR_GZIP => Some(LayerCompression::Gzip),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Check if a media type represents a tar-based layer.
+///
+/// This covers the OCI layer media types and the Docker schema 2 ones.
 pub fn is_tar_media_type(media_type: &MediaType) -> bool {
-    matches!(
-        media_type,
-        MediaType::ImageLayer
-            | MediaType::ImageLayerGzip
-            | MediaType::ImageLayerZstd
-            | MediaType::ImageLayerNonDistributable
-            | MediaType::ImageLayerNonDistributableGzip
-            | MediaType::ImageLayerNonDistributableZstd
-    )
+    tar_layer_compression(media_type).is_some()
 }
 
 /// Wrap an async reader with the appropriate decompressor for the media type.
@@ -43,12 +78,13 @@ pub fn decompress_async<'a, R>(
 where
     R: AsyncRead + Unpin + Send + 'a,
 {
+    let Some(compression) = tar_layer_compression(media_type) else {
+        bail!("Unsupported layer media type for decompression: {media_type}");
+    };
     let buf = BufReader::new(reader);
-    let reader: Box<dyn AsyncRead + Unpin + Send> = match media_type {
-        MediaType::ImageLayer | MediaType::ImageLayerNonDistributable => {
-            Box::new(BufReader::with_capacity(IO_BUF_CAPACITY, buf))
-        }
-        MediaType::ImageLayerGzip | MediaType::ImageLayerNonDistributableGzip => {
+    let reader: Box<dyn AsyncRead + Unpin + Send> = match compression {
+        LayerCompression::None => Box::new(BufReader::with_capacity(IO_BUF_CAPACITY, buf)),
+        LayerCompression::Gzip => {
             let mut decoder = GzipDecoder::new(buf);
             // Gzip layers may concatenate multiple members; keep decoding past
             // the first member boundary instead of truncating there
@@ -56,7 +92,7 @@ where
             decoder.multiple_members(true);
             Box::new(BufReader::with_capacity(IO_BUF_CAPACITY, decoder))
         }
-        MediaType::ImageLayerZstd | MediaType::ImageLayerNonDistributableZstd => {
+        LayerCompression::Zstd => {
             let mut decoder = ZstdDecoder::new(buf);
             // zstd:chunked layers are multi-frame streams with interleaved
             // skippable frames (bootc-dev/bootc#2408); keep decoding past the
@@ -67,7 +103,6 @@ where
             decoder.multiple_members(true);
             Box::new(BufReader::with_capacity(IO_BUF_CAPACITY, decoder))
         }
-        _ => bail!("Unsupported layer media type for decompression: {media_type}"),
     };
     Ok(reader)
 }
@@ -115,6 +150,7 @@ where
 mod tests {
     use std::io::{Cursor, Write as _};
 
+    use composefs::fsverity::Sha256HashValue;
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use tokio::io::AsyncReadExt as _;
@@ -198,6 +234,76 @@ mod tests {
             let out = decompress_to_vec(media_type.clone(), compressed.clone()).await;
             assert_eq!(out.as_slice(), *expected, "case: {name}");
         }
+    }
+
+    #[test]
+    fn docker_layer_media_types_are_tar() {
+        for media_type in [
+            "application/vnd.docker.image.rootfs.diff.tar",
+            "application/vnd.docker.image.rootfs.diff.tar.gzip",
+            "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip",
+        ] {
+            assert!(
+                is_tar_media_type(&MediaType::Other(media_type.into())),
+                "{media_type} should be a tar layer"
+            );
+        }
+        for media_type in [
+            MediaType::ImageConfig,
+            MediaType::Other("application/vnd.docker.container.image.v1+json".into()),
+            MediaType::Other("application/octet-stream".into()),
+        ] {
+            assert!(
+                !is_tar_media_type(&media_type),
+                "{media_type} should not be a tar layer"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn docker_layer_media_types_decompress() {
+        let payload = b"docker layer content";
+        let cases = [
+            (
+                "application/vnd.docker.image.rootfs.diff.tar",
+                payload.to_vec(),
+            ),
+            (
+                "application/vnd.docker.image.rootfs.diff.tar.gzip",
+                gzip_member(payload),
+            ),
+            (
+                "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip",
+                gzip_member(payload),
+            ),
+        ];
+        for (media_type, compressed) in cases {
+            let out = decompress_to_vec(MediaType::Other(media_type.into()), compressed).await;
+            assert_eq!(out.as_slice(), payload, "case: {media_type}");
+        }
+    }
+
+    /// An uncompressed layer from containers-storage whose image has a Docker
+    /// schema 2 manifest must be stored as a tar layer splitstream, since
+    /// that is the content type the image code asks for when it reads layers
+    /// back (composefs/composefs-rs#452).
+    #[tokio::test]
+    async fn docker_uncompressed_layer_imports_as_tar_layer() {
+        let test_repo = composefs::test::TestRepo::<Sha256HashValue>::new();
+        let repo = &test_repo.repo;
+
+        let tar = crate::test_util::dumpfile_to_tar(
+            "/ 0 40755 2 0 0 0 0.0 - - -\n\
+             /hello 5 100644 1 0 0 0 0.0 - hello -\n",
+        );
+        let media_type = MediaType::Other("application/vnd.docker.image.rootfs.diff.tar".into());
+        assert!(is_tar_media_type(&media_type));
+
+        let reader = decompress_async(Cursor::new(tar), &media_type).unwrap();
+        let (layer_verity, _stats) = import_tar_async(Arc::clone(repo), reader).await.unwrap();
+
+        repo.open_stream("", Some(&layer_verity), Some(TAR_LAYER_CONTENT_TYPE))
+            .expect("layer should be readable as a tar layer splitstream");
     }
 
     #[tokio::test]
