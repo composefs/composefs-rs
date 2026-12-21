@@ -13,13 +13,13 @@ pub use digest::FsVerityHasher;
 use std::{
     fs::File,
     io::{BufRead, BufReader, Seek},
-    os::{
-        fd::{AsFd, BorrowedFd, OwnedFd},
-        unix::fs::PermissionsExt,
-    },
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
-use rustix::fs::{Mode, OFlags, open, openat};
+use rustix::{
+    fs::{Mode, OFlags, fchmod, fstat, open, openat},
+    process::geteuid,
+};
 use thiserror::Error;
 
 pub use hashvalue::{
@@ -118,9 +118,13 @@ pub fn enable_verity_with_retry<H: FsVerityHashValue>(
 
 /// Enable fs-verity on the given file.  If the given file cannot be
 /// enabled because it is opened as writable, then a new copy of the
-/// file will be returned instead.  No attempt is made to sync the
-/// copied file contents to disk, it is up to the caller to do so if
-/// desired.
+/// file will be returned instead, with the mode of the original.  No
+/// attempt is made to sync the copied file contents to disk, it is up
+/// to the caller to do so if desired.
+///
+/// The copy belongs to the current user, so if one is needed for a file
+/// owned by somebody else, that is an error.  Extended attributes are
+/// not copied.
 ///
 /// Take special note that in the case where a copied file descriptor
 /// is returned, the returned file is created as a tempfile and is
@@ -160,22 +164,11 @@ fn enable_verity_on_copy<H: FsVerityHashValue>(
 ) -> Result<OwnedFd, EnableVerityError> {
     let fd = fd.try_clone_to_owned().map_err(EnableVerityError::Io)?;
     let mut fd = File::from(fd);
-    let mode = fd.metadata()?.permissions().mode();
 
     loop {
         fd.rewind().map_err(EnableVerityError::Io)?;
 
-        let mut new_rw_fd = File::from(
-            openat(
-                &dirfd,
-                ".",
-                OFlags::CLOEXEC | OFlags::RDWR | OFlags::TMPFILE,
-                mode.into(),
-            )
-            .map_err(|e| EnableVerityError::Io(e.into()))?,
-        );
-
-        std::io::copy(&mut fd, &mut new_rw_fd)?;
+        let new_rw_fd = copy_to_tmpfile(&dirfd, &mut fd)?;
         let new_ro_fd = open(
             proc_self_fd(&new_rw_fd),
             OFlags::RDONLY | OFlags::CLOEXEC,
@@ -191,6 +184,35 @@ fn enable_verity_on_copy<H: FsVerityHashValue>(
             Err(other) => return Err(other),
         }
     }
+}
+
+/// Copies `src`, from its current position, to a new O_TMPFILE in `dirfd`
+/// with the same mode.  `src` must be owned by the current user, as the
+/// copy will be.
+fn copy_to_tmpfile(dirfd: impl AsFd, src: &mut File) -> std::io::Result<File> {
+    let stat = fstat(&*src)?;
+    let uid = geteuid().as_raw();
+    if stat.st_uid != uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "can't copy a file owned by uid {} as uid {uid}",
+                stat.st_uid
+            ),
+        ));
+    }
+
+    let mode = Mode::from_raw_mode(stat.st_mode);
+    let mut dst = File::from(openat(
+        dirfd,
+        ".",
+        OFlags::CLOEXEC | OFlags::RDWR | OFlags::TMPFILE,
+        mode,
+    )?);
+    std::io::copy(src, &mut dst)?;
+    // The mode given to openat() was masked by the umask
+    fchmod(&dst, mode)?;
+    Ok(dst)
 }
 
 /// Measures fs-verity on the given file.
@@ -745,5 +767,41 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn test_copy_to_tmpfile_keeps_mode() {
+        let tempdir = tempdir();
+        let mut src = File::create_new(tempdir.path().join("src")).unwrap();
+        src.write_all(b"hello world").unwrap();
+        // Any usual umask would drop the group and other write bits
+        fchmod(&src, Mode::from_raw_mode(0o666)).unwrap();
+
+        // The file has to be readable to be copied
+        let mut src = File::open(tempdir.path().join("src")).unwrap();
+        let mut copy = copy_to_tmpfile(File::open(tempdir.path()).unwrap(), &mut src).unwrap();
+        assert_eq!(fstat(&copy).unwrap().st_mode & 0o7777, 0o666);
+        copy.rewind().unwrap();
+        assert_eq!(std::io::read_to_string(copy).unwrap(), "hello world");
+    }
+
+    #[test]
+    fn test_enable_verity_on_copy_of_foreign_file() {
+        let tempdir = tempdir();
+        let src = if geteuid().is_root() {
+            let src = File::create_new(tempdir.path().join("src")).unwrap();
+            rustix::fs::fchown(&src, Some(rustix::fs::Uid::from_raw(1234)), None).unwrap();
+            src
+        } else {
+            File::open("/etc/passwd").unwrap()
+        };
+
+        let tempdir_fd = File::open(tempdir.path()).unwrap();
+        match enable_verity_on_copy::<Sha256HashValue>(&tempdir_fd, src.as_fd()) {
+            Err(EnableVerityError::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied)
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
     }
 }
